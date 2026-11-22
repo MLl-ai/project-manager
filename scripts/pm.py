@@ -242,9 +242,13 @@ STATUS_MAP = {
     "doing": "doing", "进行中": "doing", "在做": "doing",
     "done": "done", "完成": "done", "已完成": "done",
     "blocked": "blocked", "阻塞": "blocked", "卡住": "blocked",
+    # 三种「没做成」必须分开：取消=业务上不做；待人工=本环境做不了、人来做；
+    # 不适用=经判断这条压根不属于本项目。合并成一个 drop 会让交付缺口从统计里消失。
     "drop": "drop", "取消": "drop", "不做": "drop",
+    "manual": "manual", "待人工": "manual", "未完成待人工": "manual", "转人工": "manual",
+    "na": "na", "不适用": "na", "N/A": "na",
 }
-OPEN_STATUS = ("todo", "doing", "blocked")
+OPEN_STATUS = ("todo", "doing", "blocked", "manual")
 
 
 def norm_stage(text: str):
@@ -280,8 +284,11 @@ def parse_date(text: str):
 
 
 def overdue_days(task: dict):
-    """完成/取消的任务不算逾期；截止日期不可解析返回 None（由门禁单独报错）。"""
-    if task.get("status") in ("done", "drop"):
+    """完成/取消/不适用的任务不算逾期；待人工不算跟踪失效——它是已知缺口，不是没人跟。
+    截止日期不可解析返回 None（由门禁单独报错）。"""
+    if task.get("status") in ("done", "drop", "na"):
+        return 0
+    if task.get("status") == "manual":
         return 0
     d = parse_date(task.get("due", ""))
     if d is None:
@@ -338,8 +345,14 @@ def read_tracker(path: str):
             status = STATUS_MAP.get(row.get("状态", ""), "")
             if not status:
                 errors.append(f"第 {i} 行「{row['任务ID']}」状态无法识别：{row.get('状态')!r}"
-                              f"（可用 待办/进行中/完成/阻塞/取消）")
+                              f"（可用 待办/进行中/完成/阻塞/待人工/不适用/取消）")
                 status = "todo"
+            if status == "na" and not row.get("备注"):
+                errors.append(f"第 {i} 行「{row['任务ID']}」标了不适用却没写理由"
+                              f"（备注列写清为什么不属于本项目；不适用不阻塞，但必须留痕）")
+            if status == "manual" and not row.get("备注"):
+                errors.append(f"第 {i} 行「{row['任务ID']}」标了待人工却没写理由"
+                              f"（备注列写清转给谁、怎么算完成；待人工仍挡阶段收口）")
             tstage, terr = norm_stage(row.get("阶段", ""))
             if terr:
                 errors.append(f"第 {i} 行「{row['任务ID']}」{terr}")
@@ -784,8 +797,10 @@ def cmd_resume(a) -> int:
 
     if st.get("tasks"):
         flags = task_flags(st)
+        closed = ("done", "drop", "na")
         done = sum(1 for t in st["tasks"] if t["status"] == "done")
-        print(f"\n任务台账：{len(st['tasks'])} 条 / 完成 {done} / 未收口 {len(st['tasks']) - done}")
+        unclosed = sum(1 for t in st["tasks"] if t["status"] not in closed)
+        print(f"\n任务台账：{len(st['tasks'])} 条 / 完成 {done} / 未收口 {unclosed}")
         if flags["late"]:
             print("逾期且未升级（先定升级对象，再谈推进）：")
             for tid, od, owner in flags["late"]:
@@ -922,6 +937,10 @@ def cmd_task_set(a) -> int:
         task["status"] = STATUS_MAP[a.status]
         if task["status"] == "blocked" and not (a.block_what or task.get("block_what")):
             die("标阻塞必须写 --block-what：卡在什么上。", EXIT_BAD_STATE)
+        if task["status"] == "na" and not (a.note or task.get("note")):
+            die("标不适用必须写 --note：为什么这条不属于本项目。", EXIT_BAD_STATE)
+        if task["status"] == "manual" and not (a.note or task.get("note")):
+            die("标待人工必须写 --note：转给谁、怎么算完成。", EXIT_BAD_STATE)
     for field, key in (("owner", "owner"), ("due", "due"), ("done_when", "done_when"),
                        ("block_what", "block_what"), ("block_owner", "block_owner"),
                        ("escalate_to", "escalate_to"), ("note", "note"), ("deps", "deps")):
@@ -963,9 +982,13 @@ def cmd_tasks(a) -> int:
               f"{t.get('block_what','') or '-'}")
     done = sum(1 for t in tasks if t["status"] == "done")
     drop = sum(1 for t in tasks if t["status"] == "drop")
+    manual = sum(1 for t in tasks if t["status"] == "manual")
+    na = sum(1 for t in tasks if t["status"] == "na")
     flags = task_flags(st)
     print("-" * 62)
-    print(f"共 {len(tasks)} 条：完成 {done}，取消 {drop}，未收口 {len(tasks) - done - drop}")
+    # 待人工仍算未收口：它会挡阶段出口，不能从缺口统计里消失。
+    print(f"共 {len(tasks)} 条：完成 {done}，取消 {drop}，待人工 {manual}，不适用 {na}，"
+          f"未收口 {len(tasks) - done - drop - na}")
     if flags["bad_due"]:
         print(f"[FAIL] 截止日期无法识别：{'、'.join(flags['bad_due'])}（跟踪靠日期，格式错等于没截止）")
     if flags["blocked_no_owner"]:

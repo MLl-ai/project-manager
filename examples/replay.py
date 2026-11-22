@@ -13,6 +13,8 @@
   Part B 全链路走通 —— 九段真实产物依次过关，直到 close
 """
 
+import csv
+import io
 import json
 import os
 import pathlib
@@ -103,6 +105,19 @@ def assert_contains(text, needle, label):
         ok(label)
     else:
         no(label)
+
+
+TRACKER_HEADER = ["任务ID", "负责人", "截止", "完成标准", "状态", "阶段",
+                  "最近更新", "阻塞项", "阻塞责任人", "升级对象", "依赖任务", "备注"]
+
+
+def write_tracker(path, rows):
+    """用 csv.writer 造台账，避免手写逗号数错列导致假失败。"""
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(TRACKER_HEADER)
+    w.writerows(rows)
+    write(path, buf.getvalue())
 
 
 TMP = pathlib.Path(tempfile.mkdtemp(prefix="pm-replay-"))
@@ -243,6 +258,50 @@ T5,小王,2026-12-28,文档清单齐,待办,S6,2026-11-21,,,,,并行启动
     gate_item(G, "S5", "阶段任务已收口", False, "本阶段任务未收口 → S5 不放行")
     pm("task", "set", G, "--id", "T1", "--status", "完成")
     gate_item(G, "S6", "阶段任务已收口", False, "S6 任务未收口 → S6 不放行")
+
+    print("  三种「没做成」分开记（待人工 / 不适用 / 取消）：")
+    H = TMP / "proj-status"
+    pm("init", H, "--name", "状态三分测试")
+    pm("jump", H, "--to", "S5", "--reason", "直接验台账门禁")
+    write_tracker(H / "05-plan" / "task-tracker.csv", [
+        ["T1", "小李", "2026-12-05", "首屏 1.5s", "待人工", "S5", "2026-11-22",
+         "本环境拍不了", "张三", "周总监", "", "转张三拍摄后改成完成"],
+        ["T2", "小王", "2026-12-12", "文档清单齐", "不适用", "S5", "2026-11-22",
+         "", "", "", "", "直客委托没有投标阶段"],
+        ["T3", "小张", "2026-12-20", "联调无阻塞", "取消", "S5", "2026-11-22",
+         "", "", "", "", "业务上决定不做"],
+        ["T4", "小王", "2026-12-28", "上线冒烟", "待办", "S5", "2026-11-22",
+         "", "", "", "", ""],
+    ])
+    expect(0, "三分状态台账可同步", "task", "sync", H)
+    gate_item(H, "S5", "阶段任务已收口", False, "待人工 + 待办 → S5 不放行")
+    assert_contains(pm("tasks", H).stdout,
+                    "完成 0，取消 1，待人工 1，不适用 1，未收口 2",
+                    "tasks 分列统计：待人工仍算未收口")
+    expect(2, "task set 待人工无理由 → 拒绝", "task", "set", H,
+           "--id", "T4", "--status", "待人工")
+    expect(2, "task set 不适用无理由 → 拒绝", "task", "set", H,
+           "--id", "T4", "--status", "不适用")
+    expect(0, "task set 不适用带理由 → 接受", "task", "set", H,
+           "--id", "T4", "--status", "不适用", "--note", "不在本期交付范围")
+    expect(0, "待人工转完成", "task", "set", H, "--id", "T1", "--status", "完成")
+    gate_item(H, "S5", "阶段任务已收口", True, "不适用 / 取消不挡出口，待人工收口后放行")
+    assert_contains(pm("tasks", H).stdout,
+                    "完成 1，取消 1，待人工 0，不适用 2，未收口 0",
+                    "tasks 汇总随状态变化正确重算")
+
+    write_tracker(TMP / "bad-na.csv", [
+        ["T9", "小王", "2026-12-28", "做完", "不适用", "S5", "2026-11-22",
+         "", "", "", "", ""],
+    ])
+    expect(3, "台账里不适用无理由 → sync 拒绝", "task", "sync", H,
+           "--file", str(TMP / "bad-na.csv"))
+    write_tracker(TMP / "bad-manual.csv", [
+        ["T9", "小王", "2026-12-28", "做完", "待人工", "S5", "2026-11-22",
+         "", "", "", "", ""],
+    ])
+    expect(3, "台账里待人工无理由 → sync 拒绝", "task", "sync", H,
+           "--file", str(TMP / "bad-manual.csv"))
 
     write(TMP / "bad-stage.csv", """任务ID,负责人,截止,完成标准,状态,阶段
 T1,小李,2026-12-05,首屏,完成,第5段
